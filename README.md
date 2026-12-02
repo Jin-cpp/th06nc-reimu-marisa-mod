@@ -1,6 +1,8 @@
 # TH06NC Reimu & Marisa Enhanced
 
 > **东方红魔乡新典 · 自机强化 Mod**（`v1.0.0`）
+>
+> 🎬 **宣传与实机演示视频**：[Bilibili（BV12rkezhEcW）](https://www.bilibili.com/video/BV12rkezhEcW)
 
 适用于《东方红魔乡: New Classic》（Steam 正版 `th06nc.exe` ver 1.03）的轻量级无侵入式自机强化 Mod，附带**便携单文件配置与一键安装器**（`th06nc_mod_manager.exe`），不修改任何游戏原版文件与 `.dat` 资源，随时可一键安装或彻底还原原版。
 
