@@ -1,0 +1,29 @@
+# Build outputs
+build/
+dist/
+*.obj
+*.res
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.zip
+
+# Runtime / local manager config & logs
+th06nc_mod_manager.ini
+th06nc_mod.log
+marisa_mod.log
+marisa_homing.log
+*.log
+SHA256SUMS.txt
+
+# IDE / OS / Python cache
+.vs/
+.vscode/
+__pycache__/
+*.pyc
+Thumbs.db
+desktop.ini
+.DS_Store

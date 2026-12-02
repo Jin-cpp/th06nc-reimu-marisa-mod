@@ -1,0 +1,151 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build Mod DLL and Portable GUI Manager
+        shell: cmd
+        run: build.bat
+
+      - name: Package release assets and generate SHA256SUMS
+        id: package
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:REF_TYPE -eq 'tag') {
+            $tag = $env:REF_NAME
+          } else {
+            $tag = "dev-" + $env:GIT_SHA.Substring(0, 7)
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/manual_stage | Out-Null
+
+          Copy-Item -Path build/th06nc_mod_manager.exe -Destination dist/th06nc_mod_manager.exe -Force
+
+          Copy-Item -Path build/winmm.dll -Destination dist/manual_stage/winmm.dll -Force
+          Copy-Item -Path th06nc_mod.ini -Destination dist/manual_stage/th06nc_mod.ini -Force
+          Copy-Item -Path README.md -Destination dist/manual_stage/README.md -Force
+          Copy-Item -Path LICENSE -Destination dist/manual_stage/LICENSE -Force
+
+          $zipName = "th06nc-reimu-marisa-mod-manual-$tag.zip"
+          $zipPath = "dist/$zipName"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path dist/manual_stage/* -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -Recurse -Force dist/manual_stage
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 -Path dist/th06nc_mod_manager.exe).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $checksumText = "$exeHash  th06nc_mod_manager.exe`n$zipHash  $zipName`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), $checksumText, $utf8NoBom)
+
+          $notesTemplate = @'
+          ## TH06NC Reimu & Marisa Enhanced __TAG__
+
+          > **东方红魔乡新典 · 自机强化 Mod**（适配 Steam 正版 `th06nc.exe` ver 1.03）
+
+          ### 下载说明
+          - **`th06nc_mod_manager.exe`（推荐）**：便携单文件 GUI 管理器，内嵌最新 `winmm.dll`，双击即可自动定位游戏目录、一键安装/卸载并可视化切换预设与高级参数。
+          - **`__ZIP_NAME__`**：纯手动安装包（含 `winmm.dll` 与默认 `th06nc_mod.ini`），适合手动部署或 Steam Deck / Linux (Proton) 用户。
+            - Steam Deck / Linux 启动选项：`WINEDLLOVERRIDES="winmm=n,b" %command%`
+
+          ### 核心亮点
+          - **博丽灵梦强化**：封魔针 + 2× 高速诱导符札融合、1.5× 主武器弹速、死弹快回收、双重符卡（梦想封印 + 封魔阵）。
+          - **雾雨魔理沙强化**：追踪导弹 + 穿透激光融合、实时转向贴图、双重符卡（星尘幻想 + 极限火花）。
+          - **双人通用 255 火力进化**：128P / 190P 升级提示与防丢音效、255P Full Power 与 MAX、4 → 6（正三角）→ 8（正方形）外圈反向公转子机进化、100% 兼容原版录像格式。
+          - **三级极简 GUI 管理器**：预设模式 / 自定义模块开关 / 高级数值微调，支持保存最多 8 套自定义预设。
+
+          ### 校验值（SHA-256）
+          ```text
+          __EXE_HASH__  th06nc_mod_manager.exe
+          __ZIP_HASH__  __ZIP_NAME__
+          ```
+
+          > 本 Release 二进制文件由 GitHub Actions 直接从公开源码自动编译构建，可在上方 Actions 日志中核验构建过程。如触发 Windows SmartScreen 或杀毒软件提示，属于未签名 `winmm.dll` 代理类 Mod 的常见误报，亦可自行下载源码运行 `build.bat` 编译核对。
+          '@
+          $notes = $notesTemplate.
+            Replace('__TAG__', $tag).
+            Replace('__ZIP_NAME__', $zipName).
+            Replace('__EXE_HASH__', $exeHash).
+            Replace('__ZIP_HASH__', $zipHash)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/RELEASE_NOTES.md"), ($notes -replace "`r`n", "`n"), $utf8NoBom)
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: th06nc-reimu-marisa-mod-${{ steps.package.outputs.tag }}
+          path: |
+            dist/th06nc_mod_manager.exe
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.package.outputs.tag }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $tag = $env:TAG_NAME
+          $zipPath = "dist/$env:ZIP_NAME"
+
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+
+          if ($exists) {
+            gh release edit $tag `
+              --title "TH06NC Reimu & Marisa Enhanced $tag" `
+              --notes-file dist/RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            gh release upload $tag `
+              dist/th06nc_mod_manager.exe `
+              $zipPath `
+              dist/SHA256SUMS.txt `
+              --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag `
+              dist/th06nc_mod_manager.exe `
+              $zipPath `
+              dist/SHA256SUMS.txt `
+              --title "TH06NC Reimu & Marisa Enhanced $tag" `
+              --notes-file dist/RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
