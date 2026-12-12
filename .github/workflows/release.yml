@@ -67,21 +67,30 @@ jobs:
           $checksumText = "$exeHash  th06nc_mod_manager.exe`n$zipHash  $zipName`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), $checksumText, $utf8NoBom)
 
-          $notesTemplate = @'
-          ## TH06NC Reimu & Marisa Enhanced __TAG__
-
-          > **东方红魔乡新典 · 自机强化 Mod**（适配 Steam 正版 `th06nc.exe` ver 1.03）
-
-          ### 下载说明
-          - **`th06nc_mod_manager.exe`（推荐）**：便携单文件 GUI 管理器，内嵌最新 `winmm.dll`，双击即可自动定位游戏目录、一键安装/卸载并可视化切换预设与高级参数。
-          - **`__ZIP_NAME__`**：纯手动安装包（含 `winmm.dll` 与默认 `th06nc_mod.ini`），适合手动部署或 Steam Deck / Linux (Proton) 用户。
-            - Steam Deck / Linux 启动选项：`WINEDLLOVERRIDES="winmm=n,b" %command%`
-
+          $customNotesPath = "docs/release-notes/$tag.md"
+          if (Test-Path $customNotesPath) {
+            $bodySection = (Get-Content -Raw -Encoding UTF8 $customNotesPath).Trim()
+          } else {
+            $bodySection = @'
           ### 核心亮点
           - **博丽灵梦强化**：封魔针 + 2× 高速诱导符札融合、1.5× 主武器弹速、死弹快回收、双重符卡（梦想封印 + 封魔阵）。
           - **雾雨魔理沙强化**：追踪导弹 + 穿透激光融合、实时转向贴图、双重符卡（星尘幻想 + 极限火花）。
           - **双人通用 255 火力进化**：128P / 190P 升级提示与防丢音效、255P Full Power 与 MAX、4 → 6（正三角）→ 8（正方形）外圈反向公转子机进化、100% 兼容原版录像格式。
           - **三级极简 GUI 管理器**：预设模式 / 自定义模块开关 / 高级数值微调，支持保存最多 8 套自定义预设。
+          '@
+          }
+
+          $notesTemplate = @'
+          ## TH06NC Reimu & Marisa Enhanced __TAG__
+
+          > **东方红魔乡新典 · 自机强化 Mod**（适配 Steam 正版 `th06nc.exe` 最新版 v1.0.8，支持多版本仿真引擎及旧版录像兼容回放）
+
+          __BODY_SECTION__
+
+          ### 下载说明
+          - **`th06nc_mod_manager.exe`（推荐）**：便携单文件 GUI 管理器，内嵌最新 `winmm.dll`，双击即可自动定位游戏目录、一键安装/升级/卸载并可视化切换预设与高级参数。
+          - **`__ZIP_NAME__`**：纯手动安装包（含 `winmm.dll` 与默认 `th06nc_mod.ini`），适合手动部署或 Steam Deck / Linux (Proton) 用户。
+            - Steam Deck / Linux 启动选项：`WINEDLLOVERRIDES="winmm=n,b" %command%`
 
           ### 校验值（SHA-256）
           ```text
@@ -93,6 +102,7 @@ jobs:
           '@
           $notes = $notesTemplate.
             Replace('__TAG__', $tag).
+            Replace('__BODY_SECTION__', $bodySection).
             Replace('__ZIP_NAME__', $zipName).
             Replace('__EXE_HASH__', $exeHash).
             Replace('__ZIP_HASH__', $zipHash)

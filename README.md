@@ -1,17 +1,17 @@
 # TH06NC Reimu & Marisa Enhanced
 
-> **东方红魔乡新典 · 自机强化 Mod**（`v1.0.0`）
+> **东方红魔乡新典 · 自机强化 Mod**（`v1.0.1`）
 >
 > 🎬 **宣传与实机演示视频**：[Bilibili（BV12rkezhEcW）](https://www.bilibili.com/video/BV12rkezhEcW)
 
-适用于《东方红魔乡: New Classic》（Steam 正版 `th06nc.exe` ver 1.03）的轻量级无侵入式自机强化 Mod，附带**便携单文件配置与一键安装器**（`th06nc_mod_manager.exe`），不修改任何游戏原版文件与 `.dat` 资源，随时可一键安装或彻底还原原版。
+适用于《东方红魔乡: New Classic》（Steam 正版 `th06nc.exe` 最新版，支持多版本仿真引擎及旧版录像兼容回放）的轻量级无侵入式自机强化 Mod，附带**便携单文件配置与一键安装器**（`th06nc_mod_manager.exe`），不修改任何游戏原版文件与 `.dat` 资源，随时可一键安装或彻底还原原版。
 
 ## 快速下载
 
 前往本仓库右侧 **Releases** 页面下载最新版本（由 GitHub Actions 直接从公开源码自动构建）：
 
 - **`th06nc_mod_manager.exe`（推荐）**：便携单文件 GUI 管理器，内嵌最新 Mod 本体，无需解压或附带其他文件，双击即可一键安装、切换方案、调整参数与卸载。
-- **`th06nc-reimu-marisa-mod-manual-v1.0.0.zip`**：手动安装包（仅含 `winmm.dll` 与默认 `th06nc_mod.ini`），适合手动部署或 Steam Deck / Linux (Proton) 用户。
+- **`th06nc-reimu-marisa-mod-manual-v1.0.1.zip`**：手动安装包（仅含 `winmm.dll` 与默认 `th06nc_mod.ini`），适合手动部署或 Steam Deck / Linux (Proton) 用户。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，可用于核对下载完整性。
 
 ## 核心特性
@@ -75,7 +75,7 @@
 ## 技术细节与架构
 
 ### 实现机制
-- **无侵入加载**：基于 x64 `winmm.dll` 代理转发（完整转发 181 个系统导出函数）随游戏自动加载，运行时通过特征码动态定位目标函数与数据位点并安装跳板 Hook，不改动磁盘上的 `th06nc.exe` 或 `.dat` 资源。
+- **无侵入加载与多引擎兼容**：基于 x64 `winmm.dll` 代理转发（完整转发 181 个系统导出函数）随游戏自动加载，运行时自动发现 `.rdata` 中的版本化仿真引擎注册表（当前主引擎 `sim_current` 与归档录像引擎 `sim_v10F` 等）并分别隔离解析与 Hook，不改动磁盘上的 `th06nc.exe` 或 `.dat` 资源。
 - **火力上限与音效/录像机制**：
   - 解锁道具拾取（小 P / 大 P / Full Power `F`）、敌机击破 P 点掉落及右侧 HUD 火力条缩放与 `MAX` 显示判定；
   - 将 `ItemManager` 升级阈值表扩展至 `{8, 16, 32, 48, 64, 80, 96, 128, 190, 255, 999}`，并针对密集火力下游戏 3 槽音效队列偶发吞掉 `se_powerup` 的现象做了保底处理；
@@ -115,5 +115,5 @@ build.bat
 ## 免责声明与开源协议
 
 - 本项目为东方 Project 同人非官方社区 Mod，与上海爱丽丝幻乐团（Team Shanghai Alice）及《东方红魔乡: New Classic》官方团队无任何关联。
-- 本仓库不包含任何游戏本体文件、原版资源或版权素材，仅适配 Steam 正版 `th06nc.exe` ver 1.03。
+- 本仓库不包含任何游戏本体文件、原版资源或版权素材，仅适配 Steam 正版 `th06nc.exe`。
 - 本项目源码基于 [MIT License](LICENSE) 开源。

@@ -31,31 +31,16 @@ enum class ActiveRole : uint8_t {
 
 ActiveRole g_activeRole = ActiveRole::None;
 
-PlayerRegisterChainFn g_origRegisterChain = nullptr;
 ReplayRegisterChainFn g_origReplayRegisterChain = nullptr;
-ChainCallbackFn g_origOnUpdate = nullptr;
-ChainCallbackFn g_origOnDrawHighPrio = nullptr;
-
-// Runtime toggleable binary patch descriptors
-uint8_t* g_missileRelAddr = nullptr;
-int32_t g_origMissileRel = 0;
-int32_t g_homingMissileRel = 0;
-bool g_missileHomingApplied = false;
-
-uint8_t* g_reimuHomingCapDispAddr = nullptr;
-int32_t g_origReimuHomingCapDisp = 0;
-int32_t g_fastReimuHomingCapDisp = 0;
-bool g_reimuFastHomingApplied = false;
-
-uint8_t* g_allowShotOpAddr = nullptr;
-bool g_allowShotApplied = false;
 
 struct Power255PatchState {
     bool ready = false;
     bool applied = false;
     uint8_t* enemyDropImmAddr = nullptr;        // mov eax, imm32 (+1)
     uint8_t* itemCapImmAddr[4] = {};            // mov edx, imm32 (+1)
-    uint8_t* guiCmp1Addr = nullptr;             // 4B: 66 41 3B C7 <-> 66 3D FF 00
+    uint8_t* guiCmp1Addr = nullptr;             // 4B: cmp r9w,r15w <-> cmp r9b,0xFF (or cmp ax,r15w <-> cmp ax,0x00FF)
+    uint8_t origGuiCmp1Bytes[4] = {};
+    uint8_t newGuiCmp1Bytes[4] = {};
     uint8_t* guiCmp2Addr = nullptr;             // 4B: 66 41 3B C7 <-> 66 3D FF 00
     uint8_t* guiInvDispAddr = nullptr;          // int32_t disp32: 1/128 <-> 1/256
     int32_t origGuiInvDisp = 0;
@@ -67,7 +52,28 @@ struct Power255PatchState {
     uint8_t origBigPwrSfxBytes[8] = {};
     uint8_t extBigPwrSfxBytes[8] = {};
 };
-Power255PatchState g_p255{};
+
+struct SimPatchRuntime {
+    PlayerRegisterChainFn origRegisterChain = nullptr;
+    ChainCallbackFn origOnUpdate = nullptr;
+    ChainCallbackFn origOnDrawHighPrio = nullptr;
+
+    uint8_t* missileRelAddr = nullptr;
+    int32_t origMissileRel = 0;
+    int32_t homingMissileRel = 0;
+    bool missileHomingApplied = false;
+
+    uint8_t* reimuHomingCapDispAddr = nullptr;
+    int32_t origReimuHomingCapDisp = 0;
+    int32_t fastReimuHomingCapDisp = 0;
+    bool reimuFastHomingApplied = false;
+
+    uint8_t* allowShotOpAddr = nullptr;
+    bool allowShotApplied = false;
+
+    Power255PatchState p255{};
+};
+SimPatchRuntime g_simRt[kMaxSims] = {};
 
 enum class OrbGroup : uint8_t {
     Primary = 0,
@@ -90,6 +96,7 @@ CharacterPowerBulletData g_mergedBulletsB[kPowerLevels][kMaxBulletsPerLevel] = {
 BulletMeta g_mergedMetaA[kPowerLevels][kMaxBulletsPerLevel] = {};
 BulletMeta g_mergedMetaB[kPowerLevels][kMaxBulletsPerLevel] = {};
 bool g_tablesBuilt = false;
+const CharacterPowerData* g_tablesSourceA = nullptr;
 bool g_tablesMissiles = false;
 bool g_tablesLasers = false;
 bool g_tablesOrbEvo = false;
@@ -132,14 +139,14 @@ struct DualBombState {
 };
 DualBombState g_dualBomb{};
 
-bool IsCurrentMarisaTarget() {
-    if (!g_sym.gCharacter || !g_sym.gShotType) {
+bool IsMarisaTargetForSym(const GameSymbols& sym) {
+    if (!sym.gCharacter || !sym.gShotType) {
         return false;
     }
-    if (*g_sym.gCharacter != 1) {
+    if (*sym.gCharacter != 1) {
         return false;  // Not Marisa
     }
-    const uint8_t shotType = *g_sym.gShotType;  // 0 = A, 1 = B
+    const uint8_t shotType = *sym.gShotType;  // 0 = A, 1 = B
     switch (g_config.applyTo) {
         case ApplyTarget::MarisaA:
             return shotType == 0;
@@ -151,6 +158,31 @@ bool IsCurrentMarisaTarget() {
         default:
             return true;
     }
+}
+
+bool IsReimuTargetForSym(const GameSymbols& sym) {
+    if (!sym.gCharacter || !sym.gShotType) {
+        return false;
+    }
+    if (*sym.gCharacter != 0) {
+        return false;  // Not Reimu
+    }
+    const uint8_t shotType = *sym.gShotType;  // 0 = A, 1 = B
+    switch (g_config.reimuApplyTo) {
+        case ReimuApplyTarget::ReimuA:
+            return shotType == 0;
+        case ReimuApplyTarget::ReimuB:
+            return shotType == 1;
+        case ReimuApplyTarget::None:
+            return false;
+        case ReimuApplyTarget::Both:
+        default:
+            return true;
+    }
+}
+
+bool IsCurrentMarisaTarget() {
+    return IsMarisaTargetForSym(g_sym);
 }
 
 bool IsMarisaDualWeaponMode() {
@@ -323,6 +355,7 @@ void BuildOneMergedTable(
 
 void EnsureMergedShotTablesBuilt() {
     if (g_tablesBuilt &&
+        g_tablesSourceA == g_sym.marisaAPowerTable &&
         g_tablesMissiles == g_config.enableMissiles &&
         g_tablesLasers == g_config.enableLasers &&
         g_tablesOrbEvo == g_config.enableOrbEvolution) {
@@ -331,6 +364,7 @@ void EnsureMergedShotTablesBuilt() {
     BuildOneMergedTable(g_sym.marisaAPowerTable, g_mergedTableA, g_mergedBulletsA, g_mergedMetaA);
     BuildOneMergedTable(g_sym.marisaBPowerTable, g_mergedTableB, g_mergedBulletsB, g_mergedMetaB);
     g_tablesBuilt = true;
+    g_tablesSourceA = g_sym.marisaAPowerTable;
     g_tablesMissiles = g_config.enableMissiles;
     g_tablesLasers = g_config.enableLasers;
     g_tablesOrbEvo = g_config.enableOrbEvolution;
@@ -707,8 +741,9 @@ void __fastcall Hook_DualMarisaBombDraw(uint8_t* player) {
 }
 
 int __fastcall Hook_PlayerOnUpdate(uint8_t* player) {
+    ChainCallbackFn origUpd = g_simRt[g_activeSimIdx].origOnUpdate;
     if (g_activeRole == ActiveRole::None) {
-        return g_origOnUpdate(player);
+        return origUpd(player);
     }
 
     ResetPrimaryVolleyDecision();
@@ -742,7 +777,7 @@ int __fastcall Hook_PlayerOnUpdate(uint8_t* player) {
         }
     }
 
-    const int ret = g_origOnUpdate(player);
+    const int ret = origUpd(player);
 
     if (!timeStopped && player) {
         const bool dual = IsActiveDualWeaponMode();
@@ -779,8 +814,9 @@ int __fastcall Hook_PlayerOnUpdate(uint8_t* player) {
 }
 
 int __fastcall Hook_PlayerOnDrawHighPrio(uint8_t* player) {
+    ChainCallbackFn origDraw = g_simRt[g_activeSimIdx].origOnDrawHighPrio;
     if (g_activeRole == ActiveRole::None) {
-        return g_origOnDrawHighPrio(player);
+        return origDraw(player);
     }
 
     const bool dual = IsActiveDualWeaponMode();
@@ -797,7 +833,7 @@ int __fastcall Hook_PlayerOnDrawHighPrio(uint8_t* player) {
         }
     }
 
-    const int ret = g_origOnDrawHighPrio(player);
+    const int ret = origDraw(player);
 
     if (player && g_extraOrbsInitialized && g_sym.gAnmManagerPtr && *g_sym.gAnmManagerPtr) {
         const bool hideGlobal = g_sym.gHidePlayerFlag && (*g_sym.gHidePlayerFlag != 0);
@@ -859,99 +895,138 @@ void ApplyBombModeToPlayer(uint8_t* player) {
     }
 }
 
-void SetMissileHomingPatchState(bool enable) {
-    if (!g_missileRelAddr || g_missileHomingApplied == enable) {
+void SetMissileHomingPatchState(int simIdx, bool enable) {
+    SimPatchRuntime& rt = g_simRt[simIdx];
+    if (!rt.missileRelAddr || rt.missileHomingApplied == enable) {
         return;
     }
-    const int32_t targetRel = enable ? g_homingMissileRel : g_origMissileRel;
-    if (PatchMemory(g_missileRelAddr, &targetRel, sizeof(targetRel))) {
-        g_missileHomingApplied = enable;
+    const int32_t targetRel = enable ? rt.homingMissileRel : rt.origMissileRel;
+    if (PatchMemory(rt.missileRelAddr, &targetRel, sizeof(targetRel))) {
+        rt.missileHomingApplied = enable;
     }
 }
 
-void SetReimuFastHomingPatchState(bool enable) {
-    if (!g_reimuHomingCapDispAddr || g_reimuFastHomingApplied == enable) {
+void SetReimuFastHomingPatchState(int simIdx, bool enable) {
+    SimPatchRuntime& rt = g_simRt[simIdx];
+    if (!rt.reimuHomingCapDispAddr || rt.reimuFastHomingApplied == enable) {
         return;
     }
-    const int32_t targetDisp = enable ? g_fastReimuHomingCapDisp : g_origReimuHomingCapDisp;
-    if (PatchMemory(g_reimuHomingCapDispAddr, &targetDisp, sizeof(targetDisp))) {
-        g_reimuFastHomingApplied = enable;
+    const int32_t targetDisp = enable ? rt.fastReimuHomingCapDisp : rt.origReimuHomingCapDisp;
+    if (PatchMemory(rt.reimuHomingCapDispAddr, &targetDisp, sizeof(targetDisp))) {
+        rt.reimuFastHomingApplied = enable;
     }
 }
 
-void SetAllowShotDuringBombPatchState(bool enable) {
-    if (!g_allowShotOpAddr || g_allowShotApplied == enable) {
+void SetAllowShotDuringBombPatchState(int simIdx, bool enable) {
+    SimPatchRuntime& rt = g_simRt[simIdx];
+    if (!rt.allowShotOpAddr || rt.allowShotApplied == enable) {
         return;
     }
     const uint8_t op = enable ? 0xEB : 0x74;
-    if (PatchMemory(g_allowShotOpAddr, &op, 1)) {
-        g_allowShotApplied = enable;
+    if (PatchMemory(rt.allowShotOpAddr, &op, 1)) {
+        rt.allowShotApplied = enable;
     }
 }
 
-void SetPower255PatchState(bool enable) {
-    if (!g_p255.ready || g_p255.applied == enable) {
+void SetPower255PatchState(int simIdx, bool enable) {
+    Power255PatchState& p255 = g_simRt[simIdx].p255;
+    if (!p255.ready || p255.applied == enable) {
         return;
     }
     const uint32_t capVal = enable ? 255u : 128u;
-    static constexpr uint8_t kOrigCmp[4] = {0x66, 0x41, 0x3B, 0xC7};  // cmp ax, r15w
-    static constexpr uint8_t kNewCmp[4] = {0x66, 0x3D, 0xFF, 0x00};   // cmp ax, 0x00FF
-    const uint8_t* cmpBytes = enable ? kNewCmp : kOrigCmp;
-    const int32_t guiDisp = enable ? (g_p255.origGuiInvDisp - 8) : g_p255.origGuiInvDisp;
+    static constexpr uint8_t kOrigCmp2[4] = {0x66, 0x41, 0x3B, 0xC7};  // cmp ax, r15w
+    static constexpr uint8_t kNewCmp2[4] = {0x66, 0x3D, 0xFF, 0x00};   // cmp ax, 0x00FF
+    const int32_t guiDisp = enable ? (p255.origGuiInvDisp - 8) : p255.origGuiInvDisp;
 
     bool ok = true;
-    ok &= PatchMemory(g_p255.enemyDropImmAddr, &capVal, sizeof(capVal));
+    ok &= PatchMemory(p255.enemyDropImmAddr, &capVal, sizeof(capVal));
     for (int i = 0; i < 4; ++i) {
-        ok &= PatchMemory(g_p255.itemCapImmAddr[i], &capVal, sizeof(capVal));
+        ok &= PatchMemory(p255.itemCapImmAddr[i], &capVal, sizeof(capVal));
     }
-    ok &= PatchMemory(g_p255.guiCmp1Addr, cmpBytes, 4);
-    ok &= PatchMemory(g_p255.guiCmp2Addr, cmpBytes, 4);
-    ok &= PatchMemory(g_p255.guiInvDispAddr, &guiDisp, sizeof(guiDisp));
-    if (g_p255.powerLevelTailAddr) {
+    ok &= PatchMemory(p255.guiCmp1Addr, enable ? p255.newGuiCmp1Bytes : p255.origGuiCmp1Bytes, 4);
+    ok &= PatchMemory(p255.guiCmp2Addr, enable ? kNewCmp2 : kOrigCmp2, 4);
+    ok &= PatchMemory(p255.guiInvDispAddr, &guiDisp, sizeof(guiDisp));
+    if (p255.powerLevelTailAddr) {
         static constexpr int32_t kOrigTail[3] = {999, 1, 0};
         static constexpr int32_t kExtTail[3] = {190, 255, 999};
-        ok &= PatchMemory(g_p255.powerLevelTailAddr, enable ? kExtTail : kOrigTail, sizeof(kOrigTail));
+        ok &= PatchMemory(p255.powerLevelTailAddr, enable ? kExtTail : kOrigTail, sizeof(kOrigTail));
     }
-    if (g_p255.smallPwrSfxFallbackAddr) {
+    if (p255.smallPwrSfxFallbackAddr) {
         ok &= PatchMemory(
-            g_p255.smallPwrSfxFallbackAddr,
-            enable ? g_p255.extSmallPwrSfxBytes : g_p255.origSmallPwrSfxBytes,
-            sizeof(g_p255.origSmallPwrSfxBytes));
+            p255.smallPwrSfxFallbackAddr,
+            enable ? p255.extSmallPwrSfxBytes : p255.origSmallPwrSfxBytes,
+            sizeof(p255.origSmallPwrSfxBytes));
     }
-    if (g_p255.bigPwrSfxFallbackAddr) {
+    if (p255.bigPwrSfxFallbackAddr) {
         ok &= PatchMemory(
-            g_p255.bigPwrSfxFallbackAddr,
-            enable ? g_p255.extBigPwrSfxBytes : g_p255.origBigPwrSfxBytes,
-            sizeof(g_p255.origBigPwrSfxBytes));
+            p255.bigPwrSfxFallbackAddr,
+            enable ? p255.extBigPwrSfxBytes : p255.origBigPwrSfxBytes,
+            sizeof(p255.origBigPwrSfxBytes));
     }
 
     if (ok) {
-        g_p255.applied = enable;
+        p255.applied = enable;
     }
+}
+
+int SelectReplaySimIndex(const uint8_t* replayData) {
+    if (g_simCount <= 1) {
+        return 0;
+    }
+    const GameSymbols& base = g_simSyms[0];
+    if (base.gActiveSimPtr && *base.gActiveSimPtr) {
+        const uint8_t* activeDesc = *base.gActiveSimPtr;
+        for (int i = 0; i < g_simCount; ++i) {
+            if (g_simSyms[i].simDescAddr == activeDesc) {
+                return i;
+            }
+        }
+    }
+    if (replayData) {
+        uint16_t rpySimVer = 0;
+        std::memcpy(&rpySimVer, replayData + 0x3C, sizeof(rpySimVer));
+        if (rpySimVer != 0) {
+            for (int i = 0; i < g_simCount; ++i) {
+                if (g_simSyms[i].simVersion == rpySimVer) {
+                    return i;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 int __fastcall Hook_ReplayRegisterChain(uint8_t isPlayback, const char* fileName) {
     const int ret = g_origReplayRegisterChain(isPlayback, fileName);
-    if (ret != 0 || isPlayback == 0 || !g_config.unlockPower255) {
+    if (ret != 0 || isPlayback == 0 || !g_config.unlockPower255 || g_simCount <= 0) {
         return ret;
     }
-    if (!g_sym.gPower || !g_sym.gReplayManagerPtr || !g_sym.gCurrentStage) {
-        return ret;
-    }
-    if (!IsCurrentMarisaTarget() && !IsCurrentReimuTarget()) {
+    const GameSymbols& shared = g_simSyms[0];
+    if (!shared.gReplayManagerPtr || !*shared.gReplayManagerPtr) {
         return ret;
     }
 
-    uint8_t* replayMgr = *g_sym.gReplayManagerPtr;
-    if (!replayMgr) {
+    uint8_t* replayMgr = *shared.gReplayManagerPtr;
+    uint8_t* replayData = *reinterpret_cast<uint8_t**>(replayMgr + shared.replayDataOff);
+    if (!replayData) {
         return ret;
     }
-    uint8_t* replayData = *reinterpret_cast<uint8_t**>(replayMgr + 0x70);
-    const int32_t stage = *g_sym.gCurrentStage;
-    if (!replayData || stage < 1 || stage > 7) {
+
+    const int simIdx = SelectReplaySimIndex(replayData);
+    const GameSymbols& sym = g_simSyms[simIdx];
+    if (!sym.gPower || !sym.gCurrentStage) {
         return ret;
     }
-    uint8_t* stageHdr = *reinterpret_cast<uint8_t**>(replayData + 0x40 + static_cast<size_t>(stage - 1) * 8);
+    if (!IsMarisaTargetForSym(sym) && !IsReimuTargetForSym(sym)) {
+        return ret;
+    }
+
+    const int32_t stage = *sym.gCurrentStage;
+    if (stage < 1 || stage > 7) {
+        return ret;
+    }
+    uint8_t* stageHdr = *reinterpret_cast<uint8_t**>(
+        replayData + shared.replayStageArrOff + static_cast<size_t>(stage - 1) * 8);
     if (!stageHdr) {
         return ret;
     }
@@ -961,10 +1036,11 @@ int __fastcall Hook_ReplayRegisterChain(uint8_t isPlayback, const char* fileName
     // Restore to 255P when savedPower==0 AND (full-power score count > 0 OR Challenge Mode).
     const uint8_t savedPower = stageHdr[0x0C];
     const uint8_t savedScoreCount = stageHdr[0x10];
-    const bool isChallenge = (g_sym.gIsChallengeMode && *g_sym.gIsChallengeMode != 0);
+    const bool isChallenge = (sym.gIsChallengeMode && *sym.gIsChallengeMode != 0);
     if (savedPower == 0 && (savedScoreCount > 0 || isChallenge)) {
-        *g_sym.gPower = 255u;
-        WriteLog("[TH06NCMod] Replay rescue (stage %d): restored legacy 256P overflow (0 -> 255, scoreCnt=%u, challenge=%d).",
+        *sym.gPower = 255u;
+        WriteLog("[TH06NCMod] Replay rescue [%s] (stage %d): restored legacy 256P overflow (0 -> 255, scoreCnt=%u, challenge=%d).",
+                 sym.simName,
                  stage,
                  static_cast<unsigned>(savedScoreCount),
                  isChallenge ? 1 : 0);
@@ -972,7 +1048,14 @@ int __fastcall Hook_ReplayRegisterChain(uint8_t isPlayback, const char* fileName
     return ret;
 }
 
-int __fastcall Hook_PlayerRegisterChain() {
+int __fastcall Hook_PlayerRegisterChainForSim(int simIdx) {
+    if (simIdx < 0 || simIdx >= g_simCount) {
+        return -1;
+    }
+
+    g_activeSimIdx = simIdx;
+    g_sym = g_simSyms[simIdx];
+
     g_activeRole = ActiveRole::None;
     g_extraOrbsInitialized = false;
     g_dualBomb = DualBombState{};
@@ -984,7 +1067,8 @@ int __fastcall Hook_PlayerRegisterChain() {
     std::memset(g_bulletLaserOrb, -1, sizeof(g_bulletLaserOrb));
     ResetPrimaryVolleyDecision();
 
-    const int ret = g_origRegisterChain();
+    SimPatchRuntime& rt = g_simRt[simIdx];
+    const int ret = rt.origRegisterChain();
     if (ret != 0) {
         return ret;
     }
@@ -993,10 +1077,10 @@ int __fastcall Hook_PlayerRegisterChain() {
     const bool reimuActive = IsCurrentReimuTarget();
     const bool anyActive = marisaActive || reimuActive;
 
-    SetMissileHomingPatchState(marisaActive && g_config.enableMissileHoming);
-    SetReimuFastHomingPatchState(reimuActive && g_config.reimuFastHoming);
-    SetAllowShotDuringBombPatchState(marisaActive && g_config.allowShotDuringBomb);
-    SetPower255PatchState(anyActive && g_config.unlockPower255);
+    SetMissileHomingPatchState(simIdx, marisaActive && g_config.enableMissileHoming);
+    SetReimuFastHomingPatchState(simIdx, reimuActive && g_config.reimuFastHoming);
+    SetAllowShotDuringBombPatchState(simIdx, marisaActive && g_config.allowShotDuringBomb);
+    SetPower255PatchState(simIdx, anyActive && g_config.unlockPower255);
 
     if (!anyActive) {
         return ret;
@@ -1015,13 +1099,14 @@ int __fastcall Hook_PlayerRegisterChain() {
     if (calcChain) {
         auto* cbSlot = reinterpret_cast<ChainCallbackFn*>(calcChain + 0x08);
         if (*cbSlot != &Hook_PlayerOnUpdate) {
-            g_origOnUpdate = *cbSlot;
-            auto* updBytes = reinterpret_cast<uint8_t*>(g_origOnUpdate);
+            rt.origOnUpdate = *cbSlot;
+            auto* updBytes = reinterpret_cast<uint8_t*>(rt.origOnUpdate);
             if (!g_sym.gIsTimeStopped && isInGameText(updBytes, 0x14) &&
                 updBytes[0x0D] == 0x80 && updBytes[0x0E] == 0x3D) {
                 int32_t disp = 0;
                 std::memcpy(&disp, updBytes + 0x0F, sizeof(disp));
                 g_sym.gIsTimeStopped = (updBytes + 0x0D) + 7 + disp;
+                g_simSyms[simIdx].gIsTimeStopped = g_sym.gIsTimeStopped;
             }
             *cbSlot = &Hook_PlayerOnUpdate;
         }
@@ -1032,13 +1117,14 @@ int __fastcall Hook_PlayerRegisterChain() {
     if (drawHighChain) {
         auto* cbSlot = reinterpret_cast<ChainCallbackFn*>(drawHighChain + 0x08);
         if (*cbSlot != &Hook_PlayerOnDrawHighPrio) {
-            g_origOnDrawHighPrio = *cbSlot;
-            auto* drawBytes = reinterpret_cast<uint8_t*>(g_origOnDrawHighPrio);
+            rt.origOnDrawHighPrio = *cbSlot;
+            auto* drawBytes = reinterpret_cast<uint8_t*>(rt.origOnDrawHighPrio);
             if (!g_sym.gHidePlayerFlag && isInGameText(drawBytes, 0x15A) &&
                 drawBytes[0x153] == 0x80 && drawBytes[0x154] == 0x3D) {
                 int32_t disp = 0;
                 std::memcpy(&disp, drawBytes + 0x155, sizeof(disp));
                 g_sym.gHidePlayerFlag = (drawBytes + 0x153) + 7 + disp;
+                g_simSyms[simIdx].gHidePlayerFlag = g_sym.gHidePlayerFlag;
             }
             *cbSlot = &Hook_PlayerOnDrawHighPrio;
         }
@@ -1059,13 +1145,14 @@ int __fastcall Hook_PlayerRegisterChain() {
         InitExtraOrbs(player);
         ApplyBombModeToPlayer(player);
 
-        WriteLog("[TH06NCMod] Activated for Marisa-%c | Stage=%d Pwr=%u Mode[Chal=%d Prac=%d Spell=%d Rpy=%d Diff=%u] (Missiles=%d, Homing=%d, Lasers=%d, P255=%d, OrbEvo=%d, BombMode=%d).",
+        WriteLog("[TH06NCMod] Activated [%s 0x%04X] for Marisa-%c | Stage=%d Pwr=%u Mode[Chal=%d Prac=%d Spell=%d Rpy=%d Diff=%u] (Missiles=%d, Homing=%d, Lasers=%d, P255=%d, OrbEvo=%d, BombMode=%d).",
+                 g_sym.simName, static_cast<unsigned>(g_sym.simVersion),
                  (*g_sym.gShotType == 0) ? 'A' : 'B',
                  stage, initPower, isChal, isPrac, isSpell, isRpy, diff,
                  g_config.enableMissiles ? 1 : 0,
                  g_config.enableMissileHoming ? 1 : 0,
                  g_config.enableLasers ? 1 : 0,
-                 g_p255.applied ? 1 : 0,
+                 rt.p255.applied ? 1 : 0,
                  g_config.enableOrbEvolution ? 1 : 0,
                  static_cast<int>(g_config.bombMode));
     } else {
@@ -1075,16 +1162,17 @@ int __fastcall Hook_PlayerRegisterChain() {
         InitExtraOrbs(player);
         ApplyReimuBombModeToPlayer(player);
 
-        WriteLog("[TH06NCMod] Activated for Reimu-%c | Stage=%d Pwr=%u Mode[Chal=%d Prac=%d Spell=%d Rpy=%d Diff=%u] (Needles=%d, Homing=%d, 2xHoming=%d, FastH=%d, SparkMax=%d, PrimSpd=%.2f, P255=%d, OrbEvo=%d, BombMode=%d).",
+        WriteLog("[TH06NCMod] Activated [%s 0x%04X] for Reimu-%c | Stage=%d Pwr=%u Mode[Chal=%d Prac=%d Spell=%d Rpy=%d Diff=%u] (Needles=%d, Homing=%d, 2xHoming=%d, FastH=%d, SparkMax=%d, PrimSpd=%.2f, P255=%d, OrbEvo=%d, BombMode=%d).",
+                 g_sym.simName, static_cast<unsigned>(g_sym.simVersion),
                  (*g_sym.gShotType == 0) ? 'A' : 'B',
                  stage, initPower, isChal, isPrac, isSpell, isRpy, diff,
                  g_config.reimuEnableNeedles ? 1 : 0,
                  g_config.reimuEnableHoming ? 1 : 0,
                  g_config.reimuDoubleHoming ? 1 : 0,
-                 g_reimuFastHomingApplied ? 1 : 0,
+                 rt.reimuFastHomingApplied ? 1 : 0,
                  g_config.reimuHitSparkMaxFrames,
                  static_cast<double>(g_config.reimuPrimarySpeedMult),
-                 g_p255.applied ? 1 : 0,
+                 rt.p255.applied ? 1 : 0,
                  g_config.enableOrbEvolution ? 1 : 0,
                  static_cast<int>(g_config.reimuBombMode));
     }
@@ -1092,14 +1180,32 @@ int __fastcall Hook_PlayerRegisterChain() {
     return ret;
 }
 
-bool InitMissileHomingPatch() {
-    if (!g_sym.updateBulletsSwitchAddr) {
-        WriteLog("[TH06NCMod] ERROR: UpdateBullets switch address missing.");
+template <int Idx>
+int __fastcall Hook_PlayerRegisterChainSim() {
+    return Hook_PlayerRegisterChainForSim(Idx);
+}
+
+constexpr PlayerRegisterChainFn kSimRegHooks[kMaxSims] = {
+    &Hook_PlayerRegisterChainSim<0>,
+    &Hook_PlayerRegisterChainSim<1>,
+    &Hook_PlayerRegisterChainSim<2>,
+    &Hook_PlayerRegisterChainSim<3>,
+    &Hook_PlayerRegisterChainSim<4>,
+    &Hook_PlayerRegisterChainSim<5>,
+    &Hook_PlayerRegisterChainSim<6>,
+    &Hook_PlayerRegisterChainSim<7>,
+};
+
+bool InitMissileHomingPatchForSim(int simIdx) {
+    const GameSymbols& sym = g_simSyms[simIdx];
+    SimPatchRuntime& rt = g_simRt[simIdx];
+    if (!sym.updateBulletsSwitchAddr) {
+        WriteLog("[TH06NCMod] ERROR [%s]: UpdateBullets switch address missing.", sym.simName);
         return false;
     }
 
-    uint8_t* jeCase1 = g_sym.updateBulletsSwitchAddr + 22;
-    uint8_t* jeCase2 = g_sym.updateBulletsSwitchAddr + 31;
+    uint8_t* jeCase1 = sym.updateBulletsSwitchAddr + 22;
+    uint8_t* jeCase2 = sym.updateBulletsSwitchAddr + 31;
 
     int32_t relCase1 = 0;
     int32_t relCase2 = 0;
@@ -1109,194 +1215,265 @@ bool InitMissileHomingPatch() {
     uint8_t* targetCase1 = (jeCase1 + 6) + relCase1;
     uint8_t* targetCase2 = (jeCase2 + 6) + relCase2;
 
-    static constexpr uint8_t kExpectedHead[4] = {0x66, 0x41, 0x3B, 0xD4};
-    if (std::memcmp(targetCase1, kExpectedHead, 4) != 0 ||
-        std::memcmp(targetCase2, kExpectedHead, 4) != 0) {
-        WriteLog("[TH06NCMod] ERROR: UpdateBullets target prologue check failed.");
+    // Target prologue: 66 41 3B D4 (cmp dx, r12w) or 66 41 3B D7 (cmp dx, r15w)
+    auto isValidTargetHead = [](const uint8_t* p) {
+        return p[0] == 0x66 && p[1] == 0x41 && p[2] == 0x3B && (p[3] == 0xD4 || p[3] == 0xD7);
+    };
+    if (!isValidTargetHead(targetCase1) || !isValidTargetHead(targetCase2)) {
+        WriteLog("[TH06NCMod] ERROR [%s]: UpdateBullets target prologue check failed.", sym.simName);
         return false;
     }
 
-    g_missileRelAddr = jeCase2 + 2;
-    g_origMissileRel = relCase2;
-    g_homingMissileRel = static_cast<int32_t>(targetCase1 - (jeCase2 + 6));
-    g_missileHomingApplied = false;
+    rt.missileRelAddr = jeCase2 + 2;
+    rt.origMissileRel = relCase2;
+    rt.homingMissileRel = static_cast<int32_t>(targetCase1 - (jeCase2 + 6));
+    rt.missileHomingApplied = false;
 
     if (!g_config.enableMissileHoming) {
-        WriteLog("[TH06NCMod] Missile homing disabled by config (keeping vanilla straight missiles).");
+        WriteLog("[TH06NCMod] [%s] Missile homing disabled by config (keeping vanilla straight missiles).", sym.simName);
         return true;
     }
 
-    SetMissileHomingPatchState(true);
-    if (!g_missileHomingApplied) {
-        WriteLog("[TH06NCMod] ERROR: Failed to patch missile homing jump.");
+    SetMissileHomingPatchState(simIdx, true);
+    if (!rt.missileHomingApplied) {
+        WriteLog("[TH06NCMod] ERROR [%s]: Failed to patch missile homing jump.", sym.simName);
         return false;
     }
 
-    WriteLog("[TH06NCMod] OK: Prepared missile homing redirect (case 2 @ 0x%zx -> Reimu-A case 1 @ 0x%zx).",
-             static_cast<size_t>(targetCase2 - g_sym.imageBase),
-             static_cast<size_t>(targetCase1 - g_sym.imageBase));
+    WriteLog("[TH06NCMod] OK [%s]: Prepared missile homing redirect (case 2 @ 0x%zx -> Reimu-A case 1 @ 0x%zx).",
+             sym.simName,
+             static_cast<size_t>(targetCase2 - sym.imageBase),
+             static_cast<size_t>(targetCase1 - sym.imageBase));
     return true;
 }
 
-void InitReimuHomingSpeedPatch() {
-    g_reimuHomingCapDispAddr = nullptr;
-    g_origReimuHomingCapDisp = 0;
-    g_fastReimuHomingCapDisp = 0;
-    g_reimuFastHomingApplied = false;
+void InitReimuHomingSpeedPatchForSim(int simIdx) {
+    const GameSymbols& sym = g_simSyms[simIdx];
+    SimPatchRuntime& rt = g_simRt[simIdx];
+    rt.reimuHomingCapDispAddr = nullptr;
+    rt.origReimuHomingCapDisp = 0;
+    rt.fastReimuHomingCapDisp = 0;
+    rt.reimuFastHomingApplied = false;
 
-    if (!g_sym.updateBulletsSwitchAddr) {
+    if (!sym.updateBulletsSwitchAddr) {
         return;
     }
 
-    // Player::OnUpdate (RVA 0x6AEBC = updateBulletsSwitchAddr - 0x24):
-    //   F3 44 0F 10 15 <disp32>  movss xmm10, [rip+disp32]  ; loads 10.0f homing speed cap
-    // Exactly +0x10 bytes later in .rdata sits native 14.0f (verified against th06nc.exe ver 1.03).
-    uint8_t* movssInsn = g_sym.updateBulletsSwitchAddr - 0x24;
-    static constexpr uint8_t kMovssXmm10[5] = {0xF3, 0x44, 0x0F, 0x10, 0x15};
-    if (std::memcmp(movssInsn, kMovssXmm10, sizeof(kMovssXmm10)) != 0) {
-        WriteLog("[TH06NCMod] WARN: Reimu homing speed cap instruction mismatch; keeping vanilla 10.0 px/f.");
-        return;
-    }
-
+    // Dynamically scan [updateBulletsSwitchAddr - 0x40, updateBulletsSwitchAddr) for:
+    //   F3 44 0F 10 <modrm> <disp32>  (movss xmm8..15, [rip+disp32]) loading native 10.0f homing speed cap
+    uint8_t* movssInsn = nullptr;
     int32_t origDisp = 0;
-    std::memcpy(&origDisp, movssInsn + 5, sizeof(origDisp));
-    uint8_t* val10Addr = movssInsn + 9 + origDisp;
-    uint8_t* val14Addr = val10Addr + 0x10;
+    uint8_t* val10Addr = nullptr;
 
-    float v10 = 0.0f;
-    float v14 = 0.0f;
-    std::memcpy(&v10, val10Addr, sizeof(v10));
-    std::memcpy(&v14, val14Addr, sizeof(v14));
-    if (std::fabs(v10 - 10.0f) > 1e-5f || std::fabs(v14 - 14.0f) > 1e-5f) {
-        WriteLog("[TH06NCMod] WARN: Reimu homing speed constants mismatch (%.3f, %.3f); keeping vanilla 10.0 px/f.", v10, v14);
+    uint8_t* scanStart = sym.updateBulletsSwitchAddr - 0x40;
+    if (sym.textStart && scanStart < sym.textStart) {
+        scanStart = sym.textStart;
+    }
+    for (uint8_t* p = scanStart; p + 9 <= sym.updateBulletsSwitchAddr; ++p) {
+        if (p[0] == 0xF3 && p[1] == 0x44 && p[2] == 0x0F && p[3] == 0x10 && (p[4] & 0xC7) == 0x05) {
+            int32_t d = 0;
+            std::memcpy(&d, p + 5, sizeof(d));
+            uint8_t* candAddr = p + 9 + d;
+            float v = 0.0f;
+            std::memcpy(&v, candAddr, sizeof(v));
+            if (std::fabs(v - 10.0f) < 1e-5f) {
+                movssInsn = p;
+                origDisp = d;
+                val10Addr = candAddr;
+                break;
+            }
+        }
+    }
+    if (!movssInsn || !val10Addr) {
+        WriteLog("[TH06NCMod] WARN [%s]: Reimu homing speed cap instruction mismatch; keeping vanilla 10.0 px/f.", sym.simName);
         return;
     }
 
-    g_reimuHomingCapDispAddr = movssInsn + 5;
-    g_origReimuHomingCapDisp = origDisp;
-    g_fastReimuHomingCapDisp = origDisp + 0x10;
-    g_reimuFastHomingApplied = false;
+    // Reuse native 14.0f resolved from laser divss (+0xBF), with fallback to +0x10 / +0x1C
+    uint8_t* val14Addr = sym.laserScaleDivisorAddr;
+    auto is14f = [](const uint8_t* addr) {
+        if (!addr) return false;
+        float v = 0.0f;
+        std::memcpy(&v, addr, sizeof(v));
+        return std::fabs(v - 14.0f) < 1e-5f;
+    };
+    if (!is14f(val14Addr)) {
+        if (is14f(val10Addr + 0x1C)) {
+            val14Addr = val10Addr + 0x1C;
+        } else if (is14f(val10Addr + 0x10)) {
+            val14Addr = val10Addr + 0x10;
+        } else {
+            WriteLog("[TH06NCMod] WARN [%s]: Native 14.0f constant not found; keeping vanilla 10.0 px/f.", sym.simName);
+            return;
+        }
+    }
 
-    WriteLog("[TH06NCMod] OK: Prepared Reimu fast homing cap patch (10.0 -> 14.0 px/f @ RVA 0x%zx -> 0x%zx).",
-             static_cast<size_t>(movssInsn - g_sym.imageBase),
-             static_cast<size_t>(val14Addr - g_sym.imageBase));
+    const ptrdiff_t fastDispDiff = val14Addr - (movssInsn + 9);
+    if (fastDispDiff < INT32_MIN || fastDispDiff > INT32_MAX) {
+        return;
+    }
+
+    rt.reimuHomingCapDispAddr = movssInsn + 5;
+    rt.origReimuHomingCapDisp = origDisp;
+    rt.fastReimuHomingCapDisp = static_cast<int32_t>(fastDispDiff);
+    rt.reimuFastHomingApplied = false;
+
+    WriteLog("[TH06NCMod] OK [%s]: Prepared Reimu fast homing cap patch (10.0 -> 14.0 px/f @ RVA 0x%zx -> 0x%zx).",
+             sym.simName,
+             static_cast<size_t>(movssInsn - sym.imageBase),
+             static_cast<size_t>(val14Addr - sym.imageBase));
 }
 
-void InitAllowShotDuringBombPatch() {
-    if (!g_sym.allowShotDuringBombAddr) {
+void InitAllowShotDuringBombPatchForSim(int simIdx) {
+    const GameSymbols& sym = g_simSyms[simIdx];
+    SimPatchRuntime& rt = g_simRt[simIdx];
+    if (!sym.allowShotDuringBombAddr) {
         if (g_config.allowShotDuringBomb) {
-            WriteLog("[TH06NCMod] WARN: AllowShotDuringBomb site not found.");
+            WriteLog("[TH06NCMod] WARN [%s]: AllowShotDuringBomb site not found.", sym.simName);
         }
         return;
     }
-    uint8_t* jeSite = g_sym.allowShotDuringBombAddr + 7;
+    uint8_t* jeSite = sym.allowShotDuringBombAddr + 7;
     if (jeSite[0] == 0x74 && jeSite[1] == 0x16) {
-        g_allowShotOpAddr = jeSite;
-        g_allowShotApplied = false;
+        rt.allowShotOpAddr = jeSite;
+        rt.allowShotApplied = false;
         if (g_config.allowShotDuringBomb) {
-            SetAllowShotDuringBombPatchState(true);
-            if (g_allowShotApplied) {
-                WriteLog("[TH06NCMod] OK: Prepared shooting-during-bomb patch (RVA 0x%zx).",
-                         static_cast<size_t>(jeSite - g_sym.imageBase));
+            SetAllowShotDuringBombPatchState(simIdx, true);
+            if (rt.allowShotApplied) {
+                WriteLog("[TH06NCMod] OK [%s]: Prepared shooting-during-bomb patch (RVA 0x%zx).",
+                         sym.simName,
+                         static_cast<size_t>(jeSite - sym.imageBase));
             }
         }
     }
 }
 
-void InitPower255Patches() {
-    g_p255 = Power255PatchState{};
+void InitPower255PatchesForSim(int simIdx) {
+    const GameSymbols& sym = g_simSyms[simIdx];
+    Power255PatchState& p255 = g_simRt[simIdx].p255;
+    p255 = Power255PatchState{};
 
-    if (!g_sym.enemyDropPower128Addr || !g_sym.guiPowerCmp1Addr || !g_sym.guiPowerCmp2Addr ||
-        !g_sym.itemMgrCapAddr[0] || !g_sym.itemMgrCapAddr[1] ||
-        !g_sym.itemMgrCapAddr[2] || !g_sym.itemMgrCapAddr[3]) {
+    if (!sym.enemyDropPower128Addr || !sym.guiPowerCmp1Addr || !sym.guiPowerCmp2Addr ||
+        !sym.itemMgrCapAddr[0] || !sym.itemMgrCapAddr[1] ||
+        !sym.itemMgrCapAddr[2] || !sym.itemMgrCapAddr[3]) {
         if (g_config.unlockPower255) {
-            WriteLog("[TH06NCMod] WARN: One or more Power 255 patch sites not found; keeping vanilla 128 cap.");
+            WriteLog("[TH06NCMod] WARN [%s]: One or more Power 255 patch sites not found; keeping vanilla 128 cap.", sym.simName);
         }
         return;
     }
 
-    // Verify Gui::OnDraw movss xmm8, [rip+disp32] at guiPowerCmp1Addr + 0x34
-    uint8_t* movssInsn = g_sym.guiPowerCmp1Addr + 0x34;
+    // Determine exact 4-byte comparison patch for GuiPowerCmp1:
+    //   v1.10+: 66 45 3B CF (cmp r9w, r15w) -> 41 80 F9 FF (cmp r9b, 0xFF)
+    //   legacy: 66 41 3B C7 (cmp ax, r15w)  -> 66 3D FF 00 (cmp ax, 0x00FF)
+    uint8_t* cmp1Addr = sym.guiPowerCmp1Addr + sym.guiPowerCmp1Off;
+    static constexpr uint8_t kCmpR9wR15w[4] = {0x66, 0x45, 0x3B, 0xCF};
+    static constexpr uint8_t kCmpR9b255[4] = {0x41, 0x80, 0xF9, 0xFF};
+    static constexpr uint8_t kCmpAxR15w[4] = {0x66, 0x41, 0x3B, 0xC7};
+    static constexpr uint8_t kCmpAx255[4] = {0x66, 0x3D, 0xFF, 0x00};
+    if (std::memcmp(cmp1Addr, kCmpR9wR15w, 4) == 0) {
+        std::memcpy(p255.origGuiCmp1Bytes, kCmpR9wR15w, 4);
+        std::memcpy(p255.newGuiCmp1Bytes, kCmpR9b255, 4);
+    } else if (std::memcmp(cmp1Addr, kCmpAxR15w, 4) == 0) {
+        std::memcpy(p255.origGuiCmp1Bytes, kCmpAxR15w, 4);
+        std::memcpy(p255.newGuiCmp1Bytes, kCmpAx255, 4);
+    } else {
+        WriteLog("[TH06NCMod] WARN [%s]: GuiPowerCmp1 instruction mismatch; keeping vanilla 128 cap.", sym.simName);
+        return;
+    }
+
+    // Dynamically locate Gui::OnDraw movss xmm8, [rip+disp32] (1/128) within [guiPowerCmp1Addr, +0x60)
     static constexpr uint8_t kMovssXmm8[5] = {0xF3, 0x44, 0x0F, 0x10, 0x05};
-    if (std::memcmp(movssInsn, kMovssXmm8, sizeof(kMovssXmm8)) != 0) {
-        WriteLog("[TH06NCMod] WARN: Gui power bar scale instruction mismatch; keeping vanilla 128 cap.");
-        return;
-    }
-
+    uint8_t* movssInsn = nullptr;
     int32_t disp = 0;
-    std::memcpy(&disp, movssInsn + 5, sizeof(disp));
-    uint8_t* inv128Addr = movssInsn + 9 + disp;
-    uint8_t* inv256Addr = inv128Addr - 8;
-
-    float v128 = 0.0f;
-    float v256 = 0.0f;
-    std::memcpy(&v128, inv128Addr, sizeof(v128));
-    std::memcpy(&v256, inv256Addr, sizeof(v256));
-    if (std::fabs(v128 - (1.0f / 128.0f)) > 1e-7f || std::fabs(v256 - (1.0f / 256.0f)) > 1e-7f) {
-        WriteLog("[TH06NCMod] WARN: Gui scale constants verification failed (%.7f, %.7f).", v128, v256);
+    uint8_t* inv128Addr = nullptr;
+    uint8_t* inv256Addr = nullptr;
+    for (size_t off = 0x10; off + 9 <= 0x60; ++off) {
+        uint8_t* cand = sym.guiPowerCmp1Addr + off;
+        if (std::memcmp(cand, kMovssXmm8, sizeof(kMovssXmm8)) == 0) {
+            int32_t d = 0;
+            std::memcpy(&d, cand + 5, sizeof(d));
+            uint8_t* f128Addr = cand + 9 + d;
+            uint8_t* f256Addr = f128Addr - 8;
+            float v128 = 0.0f;
+            float v256 = 0.0f;
+            std::memcpy(&v128, f128Addr, sizeof(v128));
+            std::memcpy(&v256, f256Addr, sizeof(v256));
+            if (std::fabs(v128 - (1.0f / 128.0f)) <= 1e-7f &&
+                std::fabs(v256 - (1.0f / 256.0f)) <= 1e-7f) {
+                movssInsn = cand;
+                disp = d;
+                inv128Addr = f128Addr;
+                inv256Addr = f256Addr;
+                break;
+            }
+        }
+    }
+    if (!movssInsn || !inv128Addr || !inv256Addr) {
+        WriteLog("[TH06NCMod] WARN [%s]: Gui power bar 1/128 -> 1/256 scale site mismatch; keeping vanilla 128 cap.", sym.simName);
         return;
     }
 
-    g_p255.enemyDropImmAddr = g_sym.enemyDropPower128Addr + 1;
+    p255.enemyDropImmAddr = sym.enemyDropPower128Addr + 1;
     for (int i = 0; i < 4; ++i) {
-        g_p255.itemCapImmAddr[i] = g_sym.itemMgrCapAddr[i] + 1;
+        p255.itemCapImmAddr[i] = sym.itemMgrCapAddr[i] + 1;
     }
-    g_p255.guiCmp1Addr = g_sym.guiPowerCmp1Addr + 7;
-    g_p255.guiCmp2Addr = g_sym.guiPowerCmp2Addr + 7;
-    g_p255.guiInvDispAddr = movssInsn + 5;
-    g_p255.origGuiInvDisp = disp;
+    p255.guiCmp1Addr = cmp1Addr;
+    p255.guiCmp2Addr = sym.guiPowerCmp2Addr + 7;
+    p255.guiInvDispAddr = movssInsn + 5;
+    p255.origGuiInvDisp = disp;
 
-    // Optional verification of ItemManager g_PowerLevelThresholds (RVA 0x34E150):
+    // Optional verification of ItemManager g_PowerLevelThresholds:
     // Vanilla:  {8, 16, 32, 48, 64, 80, 96, 128, 999, 1, 0}
     // Extended: {8, 16, 32, 48, 64, 80, 96, 128, 190, 255, 999} so 128/190 play PowerUp+SFX and 255 plays FullPower+PowerUp+SFX
-    if (g_sym.powerLevelTableAddr) {
+    if (sym.powerLevelTableAddr) {
         static constexpr int32_t kExpectedVanilla[11] = {8, 16, 32, 48, 64, 80, 96, 128, 999, 1, 0};
-        if (std::memcmp(g_sym.powerLevelTableAddr, kExpectedVanilla, sizeof(kExpectedVanilla)) == 0) {
-            g_p255.powerLevelTailAddr = g_sym.powerLevelTableAddr + 8;
+        if (std::memcmp(sym.powerLevelTableAddr, kExpectedVanilla, sizeof(kExpectedVanilla)) == 0) {
+            p255.powerLevelTailAddr = sym.powerLevelTableAddr + 8;
         } else {
-            WriteLog("[TH06NCMod] WARN: PowerUp threshold table mismatch; keeping vanilla table.");
+            WriteLog("[TH06NCMod] WARN [%s]: PowerUp threshold table mismatch; keeping vanilla table.", sym.simName);
         }
     }
 
     // Optional PowerUp SFX (0x1F) full-queue priority patch:
     // When all 3 per-frame SFX slots are occupied by rapid shot/hit/bullet sounds,
     // overwrite slot[2] instead of silently dropping se_powerup.
-    if (g_sym.itemMgrSmallPwrSfxFallbackAddr && g_sym.itemMgrSmallPwrSfxWriteAddr) {
-        const ptrdiff_t smallRel = g_sym.itemMgrSmallPwrSfxWriteAddr - (g_sym.itemMgrSmallPwrSfxFallbackAddr + 5);
+    if (sym.itemMgrSmallPwrSfxFallbackAddr && sym.itemMgrSmallPwrSfxWriteAddr) {
+        const ptrdiff_t smallRel = sym.itemMgrSmallPwrSfxWriteAddr - (sym.itemMgrSmallPwrSfxFallbackAddr + 5);
         if (smallRel >= -128 && smallRel <= 127) {
-            g_p255.smallPwrSfxFallbackAddr = g_sym.itemMgrSmallPwrSfxFallbackAddr;
-            std::memcpy(g_p255.origSmallPwrSfxBytes, g_p255.smallPwrSfxFallbackAddr, 5);
-            g_p255.extSmallPwrSfxBytes[0] = 0x48;  // dec rax (3 -> 2)
-            g_p255.extSmallPwrSfxBytes[1] = 0xFF;
-            g_p255.extSmallPwrSfxBytes[2] = 0xC8;
-            g_p255.extSmallPwrSfxBytes[3] = 0xEB;  // jmp short writeAddr
-            g_p255.extSmallPwrSfxBytes[4] = static_cast<uint8_t>(static_cast<int8_t>(smallRel));
+            p255.smallPwrSfxFallbackAddr = sym.itemMgrSmallPwrSfxFallbackAddr;
+            std::memcpy(p255.origSmallPwrSfxBytes, p255.smallPwrSfxFallbackAddr, 5);
+            p255.extSmallPwrSfxBytes[0] = 0x48;  // dec rax (3 -> 2)
+            p255.extSmallPwrSfxBytes[1] = 0xFF;
+            p255.extSmallPwrSfxBytes[2] = 0xC8;
+            p255.extSmallPwrSfxBytes[3] = 0xEB;  // jmp short writeAddr
+            p255.extSmallPwrSfxBytes[4] = static_cast<uint8_t>(static_cast<int8_t>(smallRel));
         }
     }
-    if (g_sym.itemMgrBigPwrSfxFallbackAddr && g_sym.itemMgrSmallPwrSfxWriteAddr) {
-        const ptrdiff_t bigRel = g_sym.itemMgrSmallPwrSfxWriteAddr - (g_sym.itemMgrBigPwrSfxFallbackAddr + 8);
+    if (sym.itemMgrBigPwrSfxFallbackAddr && sym.itemMgrSmallPwrSfxWriteAddr) {
+        const ptrdiff_t bigRel = sym.itemMgrSmallPwrSfxWriteAddr - (sym.itemMgrBigPwrSfxFallbackAddr + 8);
         if (bigRel >= INT32_MIN && bigRel <= INT32_MAX) {
-            g_p255.bigPwrSfxFallbackAddr = g_sym.itemMgrBigPwrSfxFallbackAddr;
-            std::memcpy(g_p255.origBigPwrSfxBytes, g_p255.bigPwrSfxFallbackAddr, 8);
-            g_p255.extBigPwrSfxBytes[0] = 0x48;  // dec rax (3 -> 2)
-            g_p255.extBigPwrSfxBytes[1] = 0xFF;
-            g_p255.extBigPwrSfxBytes[2] = 0xC8;
-            g_p255.extBigPwrSfxBytes[3] = 0xE9;  // jmp rel32 writeAddr
+            p255.bigPwrSfxFallbackAddr = sym.itemMgrBigPwrSfxFallbackAddr;
+            std::memcpy(p255.origBigPwrSfxBytes, p255.bigPwrSfxFallbackAddr, 8);
+            p255.extBigPwrSfxBytes[0] = 0x48;  // dec rax (3 -> 2)
+            p255.extBigPwrSfxBytes[1] = 0xFF;
+            p255.extBigPwrSfxBytes[2] = 0xC8;
+            p255.extBigPwrSfxBytes[3] = 0xE9;  // jmp rel32 writeAddr
             const int32_t bigRel32 = static_cast<int32_t>(bigRel);
-            std::memcpy(g_p255.extBigPwrSfxBytes + 4, &bigRel32, sizeof(bigRel32));
+            std::memcpy(p255.extBigPwrSfxBytes + 4, &bigRel32, sizeof(bigRel32));
         }
     }
 
-    g_p255.ready = true;
-    g_p255.applied = false;
+    p255.ready = true;
+    p255.applied = false;
 
     if (g_config.unlockPower255) {
-        SetPower255PatchState(true);
-        if (g_p255.applied) {
-            WriteLog("[TH06NCMod] OK: Unlocked Power cap to 255 (ItemMgr x4, EnemyDrop, Gui MAX x2, Gui gauge 1/256 @ RVA 0x%zx, PowerUpTbl 128/190/255=%d, SfxPrio=%d).",
-                     static_cast<size_t>(inv256Addr - g_sym.imageBase),
-                     g_p255.powerLevelTailAddr ? 1 : 0,
-                     (g_p255.smallPwrSfxFallbackAddr && g_p255.bigPwrSfxFallbackAddr) ? 1 : 0);
+        SetPower255PatchState(simIdx, true);
+        if (p255.applied) {
+            WriteLog("[TH06NCMod] OK [%s]: Unlocked Power cap to 255 (ItemMgr x4, EnemyDrop, Gui MAX x2, Gui gauge 1/256 @ RVA 0x%zx, PowerUpTbl 128/190/255=%d, SfxPrio=%d).",
+                     sym.simName,
+                     static_cast<size_t>(inv256Addr - sym.imageBase),
+                     p255.powerLevelTailAddr ? 1 : 0,
+                     (p255.smallPwrSfxFallbackAddr && p255.bigPwrSfxFallbackAddr) ? 1 : 0);
         }
     }
 }
@@ -1421,28 +1598,44 @@ const Vec3* GetOuterOrbPositions() {
 }
 
 bool InstallGameplayMod() {
-    InitMissileHomingPatch();
-    InitReimuHomingSpeedPatch();
-    InitAllowShotDuringBombPatch();
-    InitPower255Patches();
-
-    void* tramp = InstallDetour15(g_sym.playerRegisterChainAddr, reinterpret_cast<void*>(&Hook_PlayerRegisterChain));
-    if (!tramp) {
-        WriteLog("[TH06NCMod] ERROR: Failed to hook Player::RegisterChain.");
+    if (g_simCount <= 0) {
+        WriteLog("[TH06NCMod] ERROR: No simulation engine resolved.");
         return false;
     }
-    g_origRegisterChain = reinterpret_cast<PlayerRegisterChainFn>(tramp);
-    WriteLog("[TH06NCMod] OK: Hooked Player::RegisterChain @ RVA 0x%zx.",
-             static_cast<size_t>(g_sym.playerRegisterChainAddr - g_sym.imageBase));
 
-    if (g_sym.replayRegisterChainAddr) {
+    for (int i = 0; i < g_simCount; ++i) {
+        g_simRt[i] = SimPatchRuntime{};
+        InitMissileHomingPatchForSim(i);
+        InitReimuHomingSpeedPatchForSim(i);
+        InitAllowShotDuringBombPatchForSim(i);
+        InitPower255PatchesForSim(i);
+
+        void* tramp = InstallDetour15(
+            g_simSyms[i].playerRegisterChainAddr,
+            reinterpret_cast<void*>(kSimRegHooks[i]));
+        if (!tramp) {
+            WriteLog("[TH06NCMod] ERROR [%s]: Failed to hook Player::RegisterChain.", g_simSyms[i].simName);
+            if (i == 0) {
+                return false;
+            }
+            continue;
+        }
+        g_simRt[i].origRegisterChain = reinterpret_cast<PlayerRegisterChainFn>(tramp);
+        WriteLog("[TH06NCMod] OK [%s 0x%04X]: Hooked Player::RegisterChain @ RVA 0x%zx.",
+                 g_simSyms[i].simName,
+                 static_cast<unsigned>(g_simSyms[i].simVersion),
+                 static_cast<size_t>(g_simSyms[i].playerRegisterChainAddr - g_simSyms[i].imageBase));
+    }
+
+    if (g_simSyms[0].replayRegisterChainAddr) {
         void* replayTramp = InstallDetour15(
-            g_sym.replayRegisterChainAddr,
+            g_simSyms[0].replayRegisterChainAddr,
             reinterpret_cast<void*>(&Hook_ReplayRegisterChain));
         if (replayTramp) {
             g_origReplayRegisterChain = reinterpret_cast<ReplayRegisterChainFn>(replayTramp);
-            WriteLog("[TH06NCMod] OK: Hooked ReplayManager::RegisterChain @ RVA 0x%zx (legacy 256P->255P playback rescue).",
-                     static_cast<size_t>(g_sym.replayRegisterChainAddr - g_sym.imageBase));
+            WriteLog("[TH06NCMod] OK: Hooked ReplayManager::RegisterChain @ RVA 0x%zx (legacy 256P->255P playback rescue across %d sims).",
+                     static_cast<size_t>(g_simSyms[0].replayRegisterChainAddr - g_simSyms[0].imageBase),
+                     g_simCount);
         } else {
             WriteLog("[TH06NCMod] WARN: Failed to hook ReplayManager::RegisterChain.");
         }

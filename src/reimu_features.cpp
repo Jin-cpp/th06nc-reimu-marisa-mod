@@ -38,6 +38,7 @@ ReimuBulletMeta g_reimuMetaA[kReimuPowerLevels][kReimuMaxBulletsPerLevel] = {};
 ReimuBulletMeta g_reimuMetaB[kReimuPowerLevels][kReimuMaxBulletsPerLevel] = {};
 
 bool g_reimuTablesBuilt = false;
+const CharacterPowerData* g_reimuTablesSourceA = nullptr;
 bool g_reimuTablesNeedles = false;
 bool g_reimuTablesHoming = false;
 bool g_reimuTablesDoubleHoming = false;
@@ -505,6 +506,7 @@ void ReclaimReimuDeadHitSparks(uint8_t* player) {
 
 void EnsureReimuShotTablesBuilt() {
     if (g_reimuTablesBuilt &&
+        g_reimuTablesSourceA == g_sym.reimuAPowerTable &&
         g_reimuTablesNeedles == g_config.reimuEnableNeedles &&
         g_reimuTablesHoming == g_config.reimuEnableHoming &&
         g_reimuTablesDoubleHoming == g_config.reimuDoubleHoming &&
@@ -516,6 +518,7 @@ void EnsureReimuShotTablesBuilt() {
     BuildOneReimuTable(g_sym.reimuAPowerTable, g_reimuTableA, g_reimuBulletsA, g_reimuMetaA);
     BuildOneReimuTable(g_sym.reimuBPowerTable, g_reimuTableB, g_reimuBulletsB, g_reimuMetaB);
     g_reimuTablesBuilt = true;
+    g_reimuTablesSourceA = g_sym.reimuAPowerTable;
     g_reimuTablesNeedles = g_config.reimuEnableNeedles;
     g_reimuTablesHoming = g_config.reimuEnableHoming;
     g_reimuTablesDoubleHoming = g_config.reimuDoubleHoming;

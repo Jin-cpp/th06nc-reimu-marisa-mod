@@ -132,23 +132,32 @@ struct BombCallbackEntry {
     BombDrawFn draw;
 };
 
+constexpr int kMaxSims = 8;
+
 struct GameSymbols {
     uint8_t* imageBase = nullptr;
     uint8_t* textStart = nullptr;
     size_t textSize = 0;
 
+    // Multi-sim identification (v1.10+ sim registry: sim_current 0x0110, sim_v10F 0x010F, etc.)
+    uint16_t simVersion = 0;
+    char simName[32] = {};
+    const uint8_t* simDescAddr = nullptr;
+    uint8_t* simTextStart = nullptr;
+    size_t simTextSize = 0;
+
     uint8_t* playerRegisterChainAddr = nullptr;
     uint8_t* gPlayer = nullptr;
 
-    uint8_t* gCharacter = nullptr;       // 0 = Reimu, 1 = Marisa (0x53cad0)
-    uint8_t* gShotType = nullptr;        // 0 = A, 1 = B (0x53cad1)
-    int32_t* gCurrentStage = nullptr;    // 1..7 (0x53cad4)
-    uint16_t* gPower = nullptr;          // 0..255 (0x53cad8)
-    uint8_t* gIsReplay = nullptr;        // 0x53d3dc
-    uint8_t* gIsPractice = nullptr;      // 0x53d404
-    uint8_t* gIsSpellPractice = nullptr; // 0x53d405
-    uint32_t* gDifficulty = nullptr;     // 0..4 (0x53d410)
-    uint8_t* gIsChallengeMode = nullptr; // 0 = Standard, 1 = Challenge (0x53d414)
+    uint8_t* gCharacter = nullptr;       // 0 = Reimu, 1 = Marisa
+    uint8_t* gShotType = nullptr;        // 0 = A, 1 = B (+0x01)
+    int32_t* gCurrentStage = nullptr;    // 1..7 (+0x04)
+    uint16_t* gPower = nullptr;          // 0..255 (+0x08)
+    uint8_t* gIsReplay = nullptr;        // +0x0A (v1.10+) / +0x90C (legacy)
+    uint8_t* gIsPractice = nullptr;      // +0x34 (v1.10+) / +0x934 (legacy)
+    uint8_t* gIsSpellPractice = nullptr; // +0x35 (v1.10+) / +0x935 (legacy)
+    uint32_t* gDifficulty = nullptr;     // 0..4 (+0x40 / +0x940)
+    uint8_t* gIsChallengeMode = nullptr; // 0 = Standard, 1 = Challenge (+0x44 / +0x944)
     uint8_t* gIsTimeStopped = nullptr;   // resolved dynamically from Player::OnUpdate
     uint8_t* gHidePlayerFlag = nullptr;  // resolved dynamically from Player::OnDrawHighPrio
 
@@ -175,22 +184,27 @@ struct GameSymbols {
     AnmDraw2Fn anmDraw2 = nullptr;
 
     uint8_t* updateBulletsSwitchAddr = nullptr;
-    float laserScaleDivisor = 14.0f;           // resolved from Player::OnUpdate (0x6af9f -> 14.0f)
+    float laserScaleDivisor = 14.0f;           // resolved from Player::OnUpdate divss (14.0f)
+    uint8_t* laserScaleDivisorAddr = nullptr;  // .rdata address of native 14.0f constant
     uint8_t* allowShotDuringBombAddr = nullptr;
 
-    // Power 255 unlock & PowerUp SFX guarantee patch sites (verified unique in th06nc.exe ver 1.03)
-    uint8_t* enemyDropPower128Addr = nullptr;          // 0x27e0e: mov eax, 0x80
-    uint8_t* guiPowerCmp1Addr = nullptr;               // 0x42985: movzx eax,[power]; cmp ax,r15w (+0x07) & movss xmm8,[1/128] (+0x34)
-    uint8_t* guiPowerCmp2Addr = nullptr;               // 0x42c67: movzx eax,[power]; cmp ax,r15w (+0x07)
-    uint8_t* itemMgrCapAddr[4] = {};                   // 0x44353, 0x444f8, 0x44df2, 0x45084: mov edx, 0x80
-    int32_t* powerLevelTableAddr = nullptr;            // 0x34e150: {8,16,32,48,64,80,96,128,999,1,0}
-    uint8_t* itemMgrSmallPwrSfxFallbackAddr = nullptr; // 0x4481e: Small P full-queue drop site
-    uint8_t* itemMgrSmallPwrSfxWriteAddr = nullptr;    // 0x4482f: writes 0x1F (se_powerup) to soundQueue[rax]
-    uint8_t* itemMgrBigPwrSfxFallbackAddr = nullptr;   // 0x44c02: Big P full-queue drop site
+    // Power 255 unlock & PowerUp SFX guarantee patch sites
+    uint8_t* enemyDropPower128Addr = nullptr;          // mov eax, 0x80; cmp [gPower], ax
+    uint8_t* guiPowerCmp1Addr = nullptr;               // movzx r9d/eax,[gPower]; cmp r9w/ax,r15w
+    size_t guiPowerCmp1Off = 7;                        // byte offset of 4B cmp instruction inside guiPowerCmp1Addr
+    uint8_t* guiPowerCmp2Addr = nullptr;               // movzx eax,[gPower]; cmp ax,r15w (+0x07)
+    uint8_t* itemMgrCapAddr[4] = {};                   // 4x mov edx, 0x80
+    int32_t* powerLevelTableAddr = nullptr;            // {8,16,32,48,64,80,96,128,999,1,0}
+    uint8_t* itemMgrSmallPwrSfxFallbackAddr = nullptr; // Small P full-queue drop site
+    uint8_t* itemMgrSmallPwrSfxWriteAddr = nullptr;    // writes 0x1F (se_powerup) to soundQueue[rax]
+    uint8_t* itemMgrBigPwrSfxFallbackAddr = nullptr;   // Big P full-queue drop site
 
-    // ReplayManager playback-only legacy rescue hook (verified unique in th06nc.exe ver 1.03)
-    uint8_t* replayRegisterChainAddr = nullptr;        // 0x6c920: ReplayManager::RegisterChain
-    uint8_t** gReplayManagerPtr = nullptr;             // 0xabae58: global ReplayManager*
+    // Shared ReplayManager playback-only legacy rescue hook & active-sim pointer
+    uint8_t* replayRegisterChainAddr = nullptr;
+    uint8_t** gReplayManagerPtr = nullptr;
+    const uint8_t** gActiveSimPtr = nullptr;
+    size_t replayDataOff = 0x68;       // offset of ReplayData* in ReplayManager (+0x68 v1.10+ / +0x70 legacy)
+    size_t replayStageArrOff = 0x60;   // offset of stageReplayData[7] in ReplayData (+0x60 v1.10+ / +0x40 legacy)
 };
 
 // Known offsets inside Player struct (verified against th06nc.exe ver 1.03)
@@ -257,6 +271,9 @@ constexpr size_t kColor = 0xEC;   // uint32_t 0xAARRGGBB
 
 extern ModConfig g_config;
 extern GameSymbols g_sym;
+extern GameSymbols g_simSyms[kMaxSims];
+extern int g_simCount;
+extern int g_activeSimIdx;
 
 // Config & Logging
 void InitModPaths(HMODULE hModule);
