@@ -1,6 +1,6 @@
 # TH06NC Reimu & Marisa Enhanced
 
-> **东方红魔乡新典 · 自机强化 Mod**（`v1.0.1`）
+> **东方红魔乡新典 · 自机强化 Mod**（`v1.0.1` · [更新日志](CHANGELOG.md)）
 >
 > 🎬 **宣传与实机演示视频**：[Bilibili（BV12rkezhEcW）](https://www.bilibili.com/video/BV12rkezhEcW)
 
@@ -69,6 +69,13 @@
 
 - 本 Mod 采用 `winmm.dll` 代理加载机制，便携安装器 `th06nc_mod_manager.exe` 内嵌了编译好的 `winmm.dll` 资源，且未购买商业代码签名证书。因此首次运行时可能触发 Windows SmartScreen（“Windows 已保护你的电脑”）或部分杀毒软件的启发式误报。
 - 本项目 **100% 开源**，所有 Release 二进制文件均由 [GitHub Actions 工作流](.github/workflows/release.yml) 在干净的 `windows-latest` 环境中直接从公开源码自动编译生成，您可以通过 Release 中的 `SHA256SUMS.txt` 与 Actions 构建日志进行核验，或直接下载源码在本地运行 `build.bat` 自行编译。
+
+## 更新日志
+
+- **v1.0.1（2026-12-12）**：适配《东方红魔乡: New Classic》v1.0.8 多仿真引擎架构（`sim_current` / `sim_v10F` 自动隔离兼容），完整支持旧版 `.rpy` 录像回放。
+- **v1.0.0（2026-12-02）**：首次正式发布（灵梦/魔理沙双武器合并与双重符卡、255 火力与 4/6/8 子机进化、便携单文件三级 GUI 管理器）。
+
+查看各版本详细改动请见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
